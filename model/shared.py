@@ -186,6 +186,87 @@ class TimeFreqSepConvolutions(nn.Module):
         x = torch.cat((x1, x2), dim=1)
         return x
 
+class TimeFreqSepConvNeXtSE(nn.Module):
+    #Implementation of Time-Frequency Separable Convolution.
+
+    def __init__(self, in_channels: int, out_channels: int, kernel_size: int, drop_path: float = 0.0, drop_path_concat: bool = False, expansion: int = 4, layer_scale_init_value=1e-6):
+        super(TimeFreqSepConvNeXtSE, self).__init__()
+        self.drop_path_concat = drop_path_concat
+        assert out_channels % 2 == 0, "Out channels must be divisible by 2"
+        half_channels = out_channels // 2
+
+        self.padding = 3
+        if kernel_size == 5:
+            self.padding = 2
+        elif kernel_size == 7:
+            self.padding = 3
+        elif kernel_size == 9:
+            self.padding = 4
+
+        self.trans_conv = ConvBnRelu(in_channels, out_channels, 1) if in_channels != out_channels else None
+        
+        self.freq_dw_conv = nn.Conv2d(half_channels, half_channels, (kernel_size, 1), padding=(self.padding, 0), groups=half_channels) # depthwise conv
+        
+        self.temp_dw_conv = nn.Conv2d(half_channels, half_channels, (1, kernel_size), padding=(0, self.padding), groups=half_channels) # depthwise conv
+
+        self.norm = LayerNorm(half_channels, eps=1e-6)
+        self.pwconv1 = nn.Linear(half_channels, expansion * half_channels) # pointwise/1x1 convs, implemented with linear layers
+        self.act = nn.GELU()
+        self.grn = GRN(expansion * half_channels)
+        self.pwconv2 = nn.Linear(expansion * half_channels, half_channels)
+        self.se = SqueezeExcite(half_channels, 0.25)
+        self.drop_path = DropPath(drop_path) if drop_path > 0. else nn.Identity()
+
+        self.shuffle_layer = ShuffleLayer(group=half_channels)
+
+    def forward(self, x):
+        # Expand or shrink channels if in_channels != out_channels
+        x = self.trans_conv(x) if self.trans_conv is not None else x
+        # Channel shuffle
+        x = self.shuffle_layer(x)
+        # Split feature maps with half the channels
+        x1, x2 = torch.split(x, x.data.size(1) // 2, dim=1)
+        # Copy x1, x2 for residual path
+        identity1 = x1
+        identity2 = x2
+
+        # Frequency-wise convolution block
+        x1 = self.freq_dw_conv(x1)
+        #x1 = x1.mean(2, keepdim=True)  # frequency average pooling
+        x1 = x1.permute(0, 2, 3, 1)
+        x1 = self.norm(x1)
+        x1 = self.pwconv1(x1)
+        x1 = self.act(x1)
+        x1 = self.grn(x1)
+        x1 = self.pwconv2(x1)
+        x1 = x1.permute(0, 3, 1, 2) # (N, H, W, C) -> (N, C, H, W)
+        x1 = self.se(x1)
+        if self.drop_path_concat:
+            x1 =  identity1 + x1    
+        else:
+            x1 =  identity1 + self.drop_path(x1)
+
+        # Time-wise convolution block
+        x2 = self.temp_dw_conv(x2)
+        #x2 = x2.mean(3, keepdim=True)  # temporal average pooling
+        x2 = x2.permute(0, 2, 3, 1)
+        x2 = self.norm(x2)
+        x2 = self.pwconv1(x2)
+        x2 = self.act(x2)
+        x2 = self.grn(x2)
+        x2 = self.pwconv2(x2)
+        x2 = x2.permute(0, 3, 1, 2) # (N, H, W, C) -> (N, C, H, W)
+        x2 = self.se(x2)
+        if self.drop_path_concat:
+            x2 =  identity2 + x2    
+        else:
+            x2 =  identity2 + self.drop_path(x2)
+
+        # Concat x1 and x2
+        x = torch.cat((x1, x2), dim=1)
+        if self.drop_path_concat:
+            x = self.drop_path(x)
+        return x
 
 class DeviceFilter(nn.Module):
     def __init__(self, device_list = ["a", "b", "c", "s1", "s2", "s3", "s4", "s5", "s6"], 

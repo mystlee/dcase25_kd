@@ -2,7 +2,7 @@ import torch
 import torch.nn as nn
 from model.beats.BEATs import BEATsConfig, BEATs
 from model.classifiers import SingleLinearClassifier, ConvClassifier
-from model.shared import ConvBnRelu, ResNorm, AdaResNorm, BroadcastBlock, TimeFreqSepConvolutions, DeviceFilter
+from model.shared import ConvBnRelu, ResNorm, AdaResNorm, BroadcastBlock, TimeFreqSepConvNeXtSE,TimeFreqSepConvolutions, DeviceFilter
 
 class _BaseBackbone(nn.Module):
     """ Base Module for backbones. """
@@ -217,6 +217,90 @@ class TFSepNetWithDevice(TFSepNet):
 
     def forward(self, x, device_name=None):
         x = self.device_filter(x, device_name)
+        x = self.conv_layers(x)
+        x = self.middle_layers(x)
+        x = self.classifier(x)
+        return x
+
+class TFSepNet_addConvNeXtSEG(_BaseBackbone):
+    """
+    Implementation of TF-SepNet-64, based on Time-Frequency Separate Convolutions. Check more details at:
+    https://ieeexplore.ieee.org/abstract/document/10447999 and
+    https://dcase.community/documents/challenge2024/technical_reports/DCASE2024_Cai_61_t1.pdf
+
+    Args:
+        in_channels (int): Number of input channels.
+        num_classes (int): Number of output classes.
+        base_channels (int): Number of base channels that controls the complexity of model.
+        depth (int): Network depth with two options: 16 or 17. When depth = 17, an additional Max-pooling layer is inserted before the last TF-SepConvs black.
+        kernel_size (int): Kernel size of each convolutional layer in TF-SepConvs blocks.
+        dropout (float): Dropout rate.
+    """
+
+    def __init__(self, in_channels: int = 1, num_classes: int = 10, base_channels: int = 64, depth: int = 19,
+                 dropout: float = 0.1, kernel_size: int = 7, drop_path_concat: bool = False, expansion: int =4):
+        super(TFSepNet_addConvNeXtSEG, self).__init__()
+        self.dropout = dropout
+        self.kernel_size = kernel_size
+        self.drop_path_concat = drop_path_concat
+        self.expansion = expansion
+        # Two settings of the depth. ``17`` have an additional Max-pooling layer before the final block of TF-SepConvs.
+        cfg = {
+            16: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 'N', 2.5, 2.5, 2.5, 'N'],
+            17: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 'N'],
+            192262: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 'N'],
+            226219: ['N', 1, 1, 'N', 'D', 1.5, 1.5, 'N', 'D', 2, 2, 2, 2, 2, 2, 'N', 'D', 2.5, 2.5, 'N'],
+            2262192: ['N', 1, 1, 'N', 'G', 1.5, 1.5, 'N', 'G', 2, 2, 2, 2, 2, 2, 'N', 'G', 2.5, 2.5, 'N'],
+            2262193: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 'N'],
+            2262194: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'G', 2, 2, 2, 2, 2, 2, 'N', 'G', 2.5, 2.5, 'N'],
+            2262195: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'G', 2.5, 2.5, 'N'],
+            2262196: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'G', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 'N'],
+            2262197: ['N', 1, 1, 'N', 'G', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 'N'],
+            2262198: ['N', 1, 1, 'N', 'G', 1.5, 1.5, 'N', 'G', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 'N'],
+            226233: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'M', 3, 3, 'N'],
+            192226: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 2.5, 2.5, 2.5, 'N'],
+            263363: ['N', 1, 1, 1, 'N', 'M', 1.5, 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 'N'],
+            293393: ['N', 1, 1, 1, 'N', 'M', 1.5, 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 2, 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 'N'],
+            4444: ['N', 1, 1, 1, 1, 'N', 'M', 1.5, 1.5, 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 2.5, 'N'],
+            2244: ['N', 1, 1, 'N', 'M', 1.5, 1.5, 'N', 'M', 2, 2, 2, 2, 'N', 'M', 2.5, 2.5, 2.5, 2.5, 'N'],
+        }
+
+        self.conv_layers = nn.Sequential(nn.Conv2d(in_channels, base_channels // 2,  3, stride=2, padding=1),
+                                        nn.BatchNorm2d(base_channels // 2),
+                                        nn.GELU(),
+                                        nn.Conv2d(base_channels // 2, 2 * base_channels, 3, stride=2, padding=1,groups=base_channels // 2),
+                                        nn.BatchNorm2d(2 * base_channels),
+                                        nn.GELU() )
+        # Compute the number of channels for each layer.
+        layer_config = [int(i * base_channels) if not isinstance(i, str) else i for i in cfg[depth]]
+        self.middle_layers = self._make_layers(base_channels, layer_config)
+        # Get the index of channel number for the cla_layer.
+        last_num_index = -1 if not isinstance(layer_config[-1], str) else -2
+        # 1x1 convolution layer as the cla_layer.
+        self.classifier = ConvClassifier(layer_config[last_num_index], num_classes)
+
+    def _make_layers(self, width: int, layer_config: list):
+        layers = []
+        vt = width * 2
+        for v in layer_config:
+            if v == 'N':
+                layers += [ResNorm(channels=vt)]
+            elif v == 'M':
+                layers += [nn.MaxPool2d(kernel_size=2, stride=2)]
+            elif v == 'D':
+                layers += [ConvBnRelu(in_channels=vt, out_channels=vt, kernel_size=2, stride=1, padding=1)]
+            elif v == 'G':
+                layers += [nn.Sequential(nn.Conv2d(in_channels=vt, out_channels=vt, kernel_size=2, stride=1, padding=1),
+                                        nn.BatchNorm2d(vt),
+                                        nn.GELU() )]
+            elif v != vt:
+                layers += [TimeFreqSepConvNeXtSE(vt, v, self.kernel_size, self.dropout, self.drop_path_concat, self.expansion)]
+                vt = v
+            else:
+                layers += [TimeFreqSepConvNeXtSE(vt, vt, self.kernel_size, self.dropout, self.drop_path_concat, self.expansion)]
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
         x = self.conv_layers(x)
         x = self.middle_layers(x)
         x = self.classifier(x)

@@ -1,0 +1,121 @@
+#### Train TF-SepNet (without knowledge distillation) ####
+#### Train TF-SepNet (without knowledge distillation) ####
+
+trainer:
+  logger:
+      # Logger to save the logs, configs, hyperparameters and checkpoints
+      class_path: lightning.pytorch.loggers.TensorBoardLogger
+      init_args:
+        # Save path
+        save_dir: log
+        # Sub-path of the save path
+        name: tfsepnet_addConvNeXtV2_trainDP025_32SEG_2262_dw7fg
+  callbacks:
+      # Show epoch instead of step on tensor board
+    - class_path: util.OverrideEpochStepCallback
+      # Monitor learning rate on tensor board
+    - class_path: lightning.pytorch.callbacks.LearningRateMonitor
+      init_args:
+        logging_interval: epoch
+#      # Stop training if `monitor` metric stop decreasing for `patience` epochs
+#    - class_path: lightning.pytorch.callbacks.EarlyStopping
+#      init_args:
+#        monitor: val_loss
+#        patience: 100
+      # Save the best model with highest validation accuracy
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        save_top_k: 1
+        monitor: val_acc
+        mode: max
+        filename: '{epoch}-{val_acc:.4f}'
+  # Max training epochs
+  max_epochs: 90
+
+ckpt_path: null
+
+model:
+  class_path: model.lit_asc.LitAcousticSceneClassificationSystem
+  init_args:
+    backbone:
+      class_path: model.backbones.TFSepNet_addConvNeXtSEGfg
+      init_args:
+        in_channels: 1
+        num_classes: 10
+        base_channels: 32
+        depth: 2262197
+        dropout: 0.25
+        drop_path_concat: False
+    # Set to ``null`` if not applied
+    data_augmentation:
+      mix_up:
+        class_path: util.MixUp
+        init_args:
+          alpha: 0.3
+      mix_style:
+        class_path: util.FreqMixStyle
+        init_args:
+          alpha: 0.4
+          p: 0.8
+      # spec_aug:
+      #   class_path: util.SpecAugmentation
+      #   init_args:
+      #     mask_size: 0.2
+      #     p: 1.0
+      filt_aug:
+        class_path: util.FilterAugmentation
+        init_args:
+          filter_type: "step"
+          db_range: [-4, 4]
+      add_noise:
+        class_path: util.AdditiveNoiseAugmentation
+        init_args:
+          snrs: [10, 20]
+      freq_mask:
+        class_path: util.FrequencyMaskAugmentation
+        init_args:
+          mask_ratio: 16
+      time_mask:
+        class_path: util.TimeMaskAugmentation
+        init_args:
+          mask_ratios: [10, 20]
+          net_pooling: 2
+      frame_shift:
+        class_path: util.FrameShiftAugmentation
+        init_args:
+          net_pooling: 2
+      dir_aug:
+        class_path: util.DeviceImpulseResponseAugmentation
+        init_args:
+          path_ir: /data/micIR/
+          p: 0.4
+    class_label: scene
+    domain_label: device
+    spec_extractor:
+      class_path: util.CpMel
+      init_args:
+        n_mels: 128
+    device_list: ["a", "b", "c", "s1", "s2", "s3", "s4", "s5", "s6", "unknown"]
+    device_unknown_prob: 0.1 
+
+data:
+  # Wrapped data module of train, valid, test DataLoaders
+  class_path: data.data_module.DCASEDataModuleCachedShared
+  init_args:
+    meta_dir: data/meta_dcase_2025
+    audio_dir: /data/TAU-urban-acoustic-scenes-2022-mobile-development
+    batch_size: 128 #256
+    num_workers: 12
+    pin_memory: true
+    sampling_rate: 32000
+    train_subset: split25
+
+optimizer:
+  class_path: torch.optim.Adam
+  init_args:
+    lr: 0.004
+lr_scheduler:
+  class_path: torch.optim.lr_scheduler.CosineAnnealingWarmRestarts
+  init_args:
+    T_0: 10
+    T_mult: 2
